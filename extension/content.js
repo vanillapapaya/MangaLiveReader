@@ -141,7 +141,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       // 세로 스크롤이면 캡처하지 않고 **이미지 한 장씩** 읽는다. 어느 쪽인지와
       // 지금 화면에 걸친 이미지 목록을 함께 준다 — background 가 그것으로 가른다.
       try {
-        sendResponse({ vertical: isVerticalReader(), images: visibleImages() });
+        sendResponse({ vertical: isVerticalReader(), images: visibleImages(msg.ahead ? aheadPx() : 0) });
       } catch (err) {
         sendResponse({ error: String(err?.stack || err) });
       }
@@ -212,7 +212,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         viewerFull: msg.viewerFull || null,
         scale: msg.scale,
         dpr: msg.dpr,
-        prefix: msg.prefix || "",
+        // **이미지 경로는 이미지마다 접두사가 다르다.** 서버의 region id 는 장마다
+        // 0 부터 다시 센다. 접두사가 없으면 두 장의 박스가 같은 id 를 갖고, 뒷장의
+        // 번역이 `getElementById` 로 **앞장의 같은 번호 박스**에 들어간다 — 미리 읽기로
+        // 한 번에 두세 장을 읽게 되자, 위로 올려 보면 엉뚱한 말풍선에 다음 장 대사가
+        // 붙어 있었다.
+        prefix: msg.prefix || (msg.anchor ? anchorPrefix(msg.anchor) : ""),
         clip: msg.clip || null,
         partial: Boolean(msg.partial),
         // 이미지 경로. 이 읽기의 좌표 기준은 **그 이미지 요소**이고, 서비스 bbox 는
@@ -355,6 +360,21 @@ const SIGNAL_MIN_PX = 200;
 //: "세로 스크롤이다" 라고 판정해 놓고 수집이 다른 것을 집으면 엉뚱한 것을 읽는다.
 const WIDE_MIN_RATIO = 0.6;
 
+//: **가운데 좁은 기둥으로 놓인 페이지**도 만화로 본다. rookie.shonenjump.com 처럼
+//: 페이지를 화면 높이에 맞춰 세로로 쌓는 사이트는 넓은 모니터에서 폭이 화면의
+//: 40% 안팎이라 `WIDE_MIN_RATIO` 에 걸린다. 그러면 세로 스크롤로 판정되지 않아
+//: 캡처 경로로 떨어지고, 스크롤할 때마다 화면 해시가 바뀌어 **조금만 내려도 다시
+//: 번역한다.** 섬네일·배너는 낮아서 높이 조건에서 걸러진다.
+const COLUMN_MIN_PX = 400;
+const COLUMN_MIN_HEIGHT_RATIO = 0.6;
+
+/** 만화 페이지로 볼 만한 이미지인가. 판정(`viewerSignals`)과 수집(`visibleImages`)이
+ *  같이 쓴다 — 둘이 다른 규칙이면 엉뚱한 것을 읽는다. */
+function isPageSized(r, vw, vh) {
+  if (r.width > vw * WIDE_MIN_RATIO) return true;
+  return r.width >= COLUMN_MIN_PX && r.height >= vh * COLUMN_MIN_HEIGHT_RATIO;
+}
+
 function viewerSignals() {
   const vw = innerWidth;
   const vh = innerHeight;
@@ -364,7 +384,7 @@ function viewerSignals() {
   for (const el of document.querySelectorAll("img")) {
     const r = el.getBoundingClientRect();
     if (r.width >= SIGNAL_MIN_PX && r.height >= SIGNAL_MIN_PX) {
-      imgs.push({ top: r.top + scrollY, bottom: r.bottom + scrollY, left: r.left, width: r.width });
+      imgs.push({ top: r.top + scrollY, bottom: r.bottom + scrollY, left: r.left, width: r.width, height: r.height });
     }
   }
   imgs.sort((a, b) => a.top - b.top);
@@ -379,8 +399,8 @@ function viewerSignals() {
 
   return {
     stacked,
-    // 넓은 이미지 하나가 화면을 채우는 형태인가 (가로 뷰어의 흔한 모습)
-    wide: imgs.filter((r) => r.width > vw * WIDE_MIN_RATIO).length,
+    // 페이지 크기의 이미지 수 (화면 폭을 채우거나, 높이를 채운 기둥)
+    wide: imgs.filter((r) => isPageSized(r, vw, vh)).length,
   };
 }
 
@@ -430,6 +450,17 @@ function isVerticalReader(s = viewerSignals()) {
 //: 읽다가 끊긴다. 한 줄 대사 높이쯤인 80px 로 둔다.
 const VISIBLE_MIN_PX = 80;
 
+//: **미리 읽기.** 화면 아래로 이만큼(화면 높이 배수) 안에 든 이미지도 같이 읽는다.
+//:
+//: 화면에 들어온 뒤에야 읽으면 장마다 번역이 몇 초씩 비어 있다. 이미지 경로는 주소가
+//: 캐시 키라 미리 읽은 결과가 버려질 일이 없고, 잃는 것은 안 읽고 떠날 한두 장의
+//: 번역 비용뿐이다. 1.5 면 세로로 긴 장 기준으로 한두 장이다.
+const AHEAD_SCREENS = 1.5;
+
+function aheadPx() {
+  return Math.round(innerHeight * AHEAD_SCREENS);
+}
+
 //: 이 길이를 넘는 주소는 키로 쓰지 않는다 (`data:` 로 박아 넣은 이미지).
 //: 키는 박스의 `data-anchor` 속성으로 들어가므로 무한정 길면 곤란하다.
 const ANCHOR_KEY_MAX = 512;
@@ -443,7 +474,7 @@ const ANCHOR_KEY_MAX = 512;
  * `done` 은 이미 박스가 붙어 있는 이미지다. background 가 그것을 건너뛴다 —
  * 캐시에서 나온다 해도 왕복은 왕복이다.
  */
-function visibleImages() {
+function visibleImages(ahead = 0) {
   const vw = innerWidth;
   const vh = innerHeight;
   const out = [];
@@ -454,8 +485,9 @@ function visibleImages() {
     if (!key || key.length > ANCHOR_KEY_MAX) continue;
     const r = el.getBoundingClientRect();
     if (r.width < SIGNAL_MIN_PX || r.height < SIGNAL_MIN_PX) continue;
-    if (r.width < vw * WIDE_MIN_RATIO) continue;
-    const seen = Math.min(r.bottom, vh) - Math.max(r.top, 0);
+    if (!isPageSized(r, vw, vh)) continue;
+    // 미리 읽기 범위만큼 화면 아래를 늘려서 잰다.
+    const seen = Math.min(r.bottom, vh + ahead) - Math.max(r.top, 0);
     // 이미지가 화면보다 작으면 그 높이만큼만 걸칠 수 있다.
     if (seen < Math.min(VISIBLE_MIN_PX, r.height)) continue;
     anchorCache.set(key, el);
@@ -470,6 +502,16 @@ function visibleImages() {
   }
   out.sort((a, b) => a.top - b.top);
   return out;
+}
+
+/** 이미지 주소 → 박스 id 접두사. 같은 주소면 언제나 같은 값이다 (FNV-1a 32비트). */
+function anchorPrefix(key) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `i${(h >>> 0).toString(36)}-`;
 }
 
 /** 키(=이미지 주소)에 해당하는 요소. 없으면 null.

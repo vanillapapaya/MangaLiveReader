@@ -170,7 +170,15 @@ async function maybeAutoEnable() {
   const sites = cfg.autoSites;
   if (sites === undefined) return; // 아직 저장 전이면 background 기본값을 모른다
   if (!hostMatches(location.hostname, sites)) return;
-  if (!pathMatches(location.pathname, cfg.autoPaths)) return;
+  // **세로로 내려 읽는 만화면 주소 낱말을 보지 않는다.** 낱말 규칙은 홈페이지 배너에
+  // 켜지는 것을 막으려는 것인데, 세로로 이어진 페이지 크기 이미지가 3장 넘는 홈페이지는
+  // 없다. rookie.shonenjump.com 의 회차 주소(`/series/<id>/<id>`)처럼 낱말이 없는
+  // 사이트에서도 켜진다.
+  let vertical = false;
+  try {
+    vertical = isVerticalReader();
+  } catch {}
+  if (!vertical && !pathMatches(location.pathname, cfg.autoPaths)) return;
 
   // 뷰어가 실제로 있는지 본다. 없으면 목차 같은 페이지다.
   let probe;
@@ -253,6 +261,34 @@ document.addEventListener(
 // 때마다 캡처하느라 오버레이가 숨었다 돌아와 **깜빡인다.** 게다가 이제 박스가
 // 뷰어를 따라가므로(followViewer) 스크롤해도 결과가 어긋나지 않아 다시 읽을 이유가
 // 없다. 스크롤로 새 페이지가 나타나는 뷰어는 DOM 변화가 같이 오므로 그쪽에 잡힌다.
+// **세로 스크롤만은 스크롤이 신호다.** 위에서 휠을 뺀 것은 가로 뷰어 이야기다.
+// 세로로 내려 읽는 페이지에서는 스크롤이 곧 페이지 넘김인데, DOM 변화가 같이 온다는
+// 보장이 없다 — rookie.shonenjump.com 은 페이지 번호가 바뀔 때만 DOM 을 건드려서,
+// 다음 이미지가 화면에 들어와도 신호가 없어 **첫 장만 번역되고 멈췄다.**
+//
+// **캡처 비교를 거치지 않는다.** 이미지 경로는 주소가 곧 페이지 신원이라 "바뀌었나"
+// 를 화면 해시로 물을 필요가 없다. 거치면 캡처 간격 제한(4초)에 걸려 빨리 내릴수록
+// 번역이 늦게 따라온다. 그래서 `page-maybe-changed` 가 아니라 `read-images` 를 보낸다.
+//
+// 스크롤이 멈춘 뒤 **화면과 그 바로 아래에 안 읽은 이미지가 있을 때만** 올린다.
+// 이미 읽은 곳을 오르내리는 동안은 아무것도 안 보낸다. 숨은 탭에서도 안 보낸다 —
+// 안 보는 탭이 번역 비용을 쓰면 안 된다.
+let scrollIdle = null;
+addEventListener(
+  "scroll",
+  () => {
+    if (!autoOn || document.hidden) return;
+    clearTimeout(scrollIdle);
+    scrollIdle = setTimeout(() => {
+      try {
+        if (!isVerticalReader()) return;
+        if (visibleImages(aheadPx()).some((im) => !im.done)) send({ type: "read-images" });
+      } catch {}
+    }, 250);
+  },
+  { passive: true, capture: true }
+);
+
 document.addEventListener(
   "keyup",
   (e) => {

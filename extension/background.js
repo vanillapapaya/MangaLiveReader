@@ -225,6 +225,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .catch((err) => sendResponse({ error: String(err.message || err) }));
     return true;
   }
+  else if (msg?.type === "read-images") {
+    // 세로 스크롤의 스크롤 신호. 캡처 비교 없이 바로 이미지를 읽는다 (`readImages`).
+    // 자동이 꺼진 탭이면 무시한다 — 콘텐츠 쪽이 이미 보지만 워커 상태가 기준이다.
+    loadState(tab.id).then((st) => st && readImages(tab, { ahead: true }));
+  }
   else if (msg?.type === "page-maybe-changed") {
     // 워커가 죽었다 살아나도 `storage.session` 에서 상태를 되찾는다 (loadState).
     schedule(tab, msg.fast);
@@ -434,6 +439,13 @@ async function check(tab, fast = false) {
     st.timer = setTimeout(() => check(tab, fast), wait + 50);
     return;
   }
+  // **세로 스크롤이면 캡처로 확인하지 않는다.** 이미지 주소가 곧 페이지 신원이라
+  // 안 읽은 이미지가 있는지만 보면 된다. `readImages` 가 그것을 알아서 거른다.
+  const view = await chrome.tabs.sendMessage(tab.id, { type: "images" }).catch(() => null);
+  if (view?.vertical && view.images?.length) {
+    await readImages(tab, { ahead: true });
+    return;
+  }
   st.busy = true;
   try {
     // 자동 확인은 **지난 읽기와 같은 영역**을 잘라야 한다. 매번 뷰어를 다시 찾으면
@@ -484,6 +496,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   const st = watching.get(tabId);
   if (st) clearTimeout(st.timer);
   watching.delete(tabId);
+  imageLanes.delete(tabId);
   lastPage.delete(tabId);
   chrome.storage.session.remove(PREV_KEY(tabId)).catch(() => {});
   chrome.storage.session.remove(KEY(tabId)).catch(() => {});
@@ -712,6 +725,72 @@ async function sha256Hex(s) {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+// ---------------------------------------------------------------------------
+// 이미지 읽기 줄 — 탭마다 하나
+//
+// 세로 스크롤에서는 읽기를 부르는 곳이 셋이다: 스크롤 신호, 자동 확인(DOM 변화),
+// 「번역」 버튼. 셋이 따로 돌면 **같은 이미지를 동시에 두 번 보낸다** — 첫 요청이
+// 끝나기 전이라 캐시도 비어 있어 번역 비용이 두 번 나간다.
+//
+// 그래서 탭마다 한 줄로 세운다. 도는 중에 온 요청은 버리지 않고 "한 번 더" 로만
+// 적어 두었다가, 끝나면 그때 화면을 다시 본다 — 읽는 사이 더 내려갔으면 거기서
+// 이어 읽는다.
+//
+// **병렬로 보내지 않는다.** 서버는 앞 장의 원문을 캐시에서 꺼내 다음 장 번역의
+// 문맥으로 쓴다(`prev_page_phash`). 두 장을 동시에 보내면 뒷장은 앞장 원문이 아직
+// 캐시에 없어 문맥 없이 번역된다. 기다림은 미리 읽기로 줄인다.
+// ---------------------------------------------------------------------------
+
+/** tabId → { running, again, refresh } */
+const imageLanes = new Map();
+
+/** 세로 스크롤이면 화면(과 그 아래)의 안 읽은 이미지를 읽는다.
+ *
+ * 돌려주는 값은 **이 경로가 맡았는가**다. `false` 면 세로 스크롤이 아니거나 이미지를
+ * 못 받는 사이트라 호출자가 캡처로 내려간다.
+ */
+async function readImages(tab, opts = {}, say = sayer(tab)) {
+  let lane = imageLanes.get(tab.id);
+  if (lane?.running) {
+    lane.again = true;
+    lane.refresh ||= Boolean(opts.refresh);
+    return true;
+  }
+  lane = { running: true, again: false, refresh: Boolean(opts.refresh) };
+  imageLanes.set(tab.id, lane);
+  try {
+    let first = true;
+    do {
+      lane.again = false;
+      const refresh = lane.refresh;
+      lane.refresh = false;
+      const view = await chrome.tabs
+        .sendMessage(tab.id, { type: "images", ahead: Boolean(opts.ahead) })
+        .catch(() => null);
+      if (!view?.vertical || !view.images?.length) return !first;
+      const ok = await runImages(tab, view.images, { refresh }, say);
+      if (!ok) {
+        if (first) say("status", { message: "캡처로 읽는다" });
+        return !first;
+      }
+      first = false;
+    } while (lane.again);
+    return true;
+  } catch (err) {
+    say("error", { data: { message: String(err.message || err) } });
+    return true;
+  } finally {
+    lane.running = false;
+  }
+}
+
+function sayer(tab) {
+  const t0 = performance.now();
+  return (type, payload) =>
+    chrome.tabs.sendMessage(tab.id, { type, ...payload, elapsed: Math.round(performance.now() - t0) })
+      .catch(() => {});
+}
+
 /** 화면에 걸친 이미지를 위에서부터 한 장씩 읽는다.
  *
  * 돌려주는 값은 **이 경로로 처리했는가**다. `false` 면 호출자가 캡처로 내려간다.
@@ -820,11 +899,8 @@ async function run(tab, override = null, prepared = null, opts = {}) {
     // 자동 감지(`check`)는 여기로 들어온다. 판정은 여전히 화면 해시로 하고,
     // 읽는 단위만 이미지가 된다. 읽기 버퍼(계획의 「자동」 절)는 아직 없다.
     if (!override && !prepared) {
-      const view = await chrome.tabs.sendMessage(tab.id, { type: "images" }).catch(() => null);
-      if (view?.vertical && view.images?.length) {
-        if (await runImages(tab, view.images, opts, say)) return;
-        say("status", { message: "캡처로 읽는다" });
-      }
+      const done = await readImages(tab, { ahead: true, refresh: Boolean(opts.refresh) }, say);
+      if (done) return;
     }
     const { probe, blob, scale, phash } = prepared ?? (await prepare(tab, override));
     // 한 줄로 합친다 — 캡처가 이미 끝난 상태로 들어오는 경로(자동 감지)에서는
